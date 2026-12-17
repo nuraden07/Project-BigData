@@ -14,6 +14,7 @@ from db_connection import get_connection
 logger = logging.getLogger(__name__)
 
 VALIDATED_FILE = SCRIPT_DIR / "validated_articles.json"
+VALIDATED_COMMENTS_FILE = SCRIPT_DIR / "validated_comments.json"
 
 def save_to_bronze():
     """
@@ -96,6 +97,92 @@ def save_to_bronze():
         raise
     finally:
         connection.close()
+
+# ============================================================
+# PENYIMPANAN KOMENTAR CTH KE BRONZE
+# ============================================================
+
+def save_comments_to_bronze():
+    """
+    Menyimpan komentar yang telah divalidasi
+    ke dalam tabel bronze.comments.
+    """
+
+    # Membaca file hasil validasi komentar
+    with VALIDATED_COMMENTS_FILE.open(
+        "r", encoding="utf-8-sig"
+    ) as file:
+        comments = json.load(file)
+
+    # Memeriksa kelengkapan data
+    if not isinstance(comments, list) or not comments:
+        raise ValueError(
+            "validated_comments.json harus berisi daftar komentar yang tidak kosong."
+        )
+
+    # Membuka koneksi database
+    connection = get_connection()
+
+    if connection is None:
+        raise ConnectionError(
+            "Gagal terhubung ke database lakehouse."
+        )
+
+    inserted_count = 0
+
+    try:
+        with connection.cursor() as cursor:
+
+            insert_query = """
+                INSERT INTO bronze.comments (
+                    article_url,
+                    comment_id,
+                    comment_text
+                )
+                VALUES (%s, %s, %s)
+                ON CONFLICT (article_url, comment_id)
+                DO NOTHING;
+            """
+
+            # Looping seluruh komentar
+            for comment in comments:
+
+                cursor.execute(
+                    insert_query,
+                    (
+                        comment["article_url"],
+                        comment["comment_id"],
+                        comment["comment_text"]
+                    )
+                )
+
+                if cursor.rowcount == 1:
+                    inserted_count += 1
+
+        # Menyimpan seluruh transaksi
+        connection.commit()
+
+    except Exception as e:
+        connection.rollback()
+
+        logger.error(
+            "Terjadi error saat insert ke bronze.comments: %s",
+            e
+        )
+
+        raise
+
+    finally:
+        connection.close()
+
+    skipped_count = len(comments) - inserted_count
+
+    print("=== HASIL PENYIMPANAN KOMENTAR KE BRONZE ===")
+    print(f"Total data diproses   : {len(comments)}")
+    print(f"Berhasil di-insert    : {inserted_count}")
+    print(f"Dilewati (Duplikat DB): {skipped_count}")
+
+    return inserted_count
 
 if __name__ == "__main__":
     save_to_bronze()

@@ -384,6 +384,129 @@ def _run_local_fallback():
     print(f"Berhasil mentransformasi {len(transformed)} artikel ke format Silver!")
     print(f"Hasil disimpan di: {output_file}")
 
+# ============================================================
+# PREPROCESSING KOMENTAR CTH - BRONZE KE SILVER
+# ============================================================
+
+def run_comments_preprocessing():
+
+    connection = get_connection()
+
+    if connection is None:
+        raise ConnectionError("Koneksi PostgreSQL gagal.")
+
+    cleaned = []
+    changed = 0
+
+    try:
+        with connection.cursor() as cursor:
+
+            # Mengambil data komentar dari Bronze
+            cursor.execute("""
+                SELECT
+                    id,
+                    article_url,
+                    comment_id,
+                    comment_text,
+                    source,
+                    created_at
+                FROM bronze.comments
+                ORDER BY id
+            """)
+
+            rows = cursor.fetchall()
+
+            print(f"Total komentar Bronze: {len(rows)}")
+
+            # Proses cleaning komentar
+            for bid, url, uid, text, source, created in rows:
+
+                # Normalisasi Unicode
+                text = unicodedata.normalize("NFC", text)
+
+                # Menghapus spasi berlebih, tab dan newline
+                text = " ".join(text.split())
+
+                # Melewati komentar kosong
+                if not text:
+                    continue
+
+                # Menyimpan hasil preprocessing ke Silver
+                cursor.execute("""
+                    INSERT INTO silver.comments AS s (
+                        bronze_id,
+                        article_url,
+                        comment_id,
+                        comment_text,
+                        source,
+                        scraped_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+
+                    ON CONFLICT (bronze_id)
+                    DO UPDATE SET
+                        comment_text = EXCLUDED.comment_text,
+                        processed_at = NOW()
+
+                    WHERE s.comment_text IS DISTINCT FROM
+                        EXCLUDED.comment_text
+                """, (
+                    bid,
+                    url,
+                    uid,
+                    text,
+                    source,
+                    created
+                ))
+
+                changed += cursor.rowcount
+
+                cleaned.append({
+                    "comment_text": text
+                })
+
+            if not cleaned:
+                raise ValueError(
+                    "Tidak ada komentar valid di Bronze."
+                )
+
+        connection.commit()
+
+    except Exception as e:
+
+        connection.rollback()
+
+        logger.error(
+            "Gagal melakukan preprocessing komentar: %s",
+            e
+        )
+
+        raise
+
+    finally:
+        connection.close()
+
+    # Menyimpan hasil preprocessing ke JSON
+    output = SCRIPT_DIR / "silver_comments.json"
+
+    tmp = output.with_suffix(".json.tmp")
+
+    tmp.write_text(
+        json.dumps(
+            cleaned,
+            ensure_ascii=False,
+            indent=4
+        ),
+        encoding="utf-8"
+    )
+
+    tmp.replace(output)
+
+    print("=== HASIL PREPROCESSING KOMENTAR ===")
+    print(f"Total dibaca           : {len(rows)}")
+    print(f"Lolos cleaning         : {len(cleaned)}")
+    print(f"Data baru/diperbarui   : {changed}")
+    print(f"Disimpan di            : {output}")
 
 run_preprocessing = main
 

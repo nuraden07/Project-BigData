@@ -55,3 +55,43 @@ with DAG(
 
     # Definisi Urutan Eksekusi Pipeline (DAG 1)
     task_scraper >> task_validator >> task_save_bronze
+
+    # ========================================================
+    # PIPELINE CRAWLING KOMENTAR CTH
+    # ========================================================
+
+    # Fungsi crawling komentar
+    def scrape_comments():
+        from main import run_comment_scraper
+        run_comment_scraper()
+
+    # Fungsi validasi komentar
+    def validate_comments():
+        from validate_raw import validate_raw_comments
+        validate_raw_comments()
+
+    # Fungsi penyimpanan komentar ke Bronze
+    def save_comments():
+        from save_raw import save_comments_to_bronze
+        save_comments_to_bronze()
+
+    # Task 4: Scraper Komentar
+    task_scraper_comments = PythonOperator(
+        task_id="scrape_comments_task",
+        python_callable=scrape_comments,
+    )
+
+    # Task 5: Validasi Komentar
+    task_validator_comments = PythonOperator(
+        task_id="validate_comments_task",
+        python_callable=validate_comments,
+    )
+
+    # Task 6: Simpan Komentar ke PostgreSQL Bronze Layer
+    task_save_comments_bronze = PythonOperator(
+        task_id="save_comments_to_bronze_task",
+        python_callable=save_comments,
+    )
+
+    # Definisi Urutan Eksekusi Pipeline Komentar
+    task_scraper_comments >> task_validator_comments >> task_save_comments_bronze

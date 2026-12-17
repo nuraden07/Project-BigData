@@ -7,6 +7,9 @@ import time
 import requests
 from pathlib import Path
 import sys
+from urllib.parse import urljoin, urldefrag
+import re
+from urllib.robotparser import RobotFileParser
 
 # Menambahkan folder script ke sys.path untuk impor modular
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -22,6 +25,19 @@ except ImportError:
 logger = logging.getLogger(__name__)
 WIB_TZ = timezone(timedelta(hours=7))
 FAILED_OUTPUT_PATH = SCRIPT_DIR / "gagal.json"
+
+# Pengaturan komentar CTH. Output VOI tetap di result.json.
+COMMENT_SITE = "https://theconservativetreehouse.com"
+COMMENT_AGENT = "StudentCommentResearch/1.0"
+COMMENT_OUTPUT_PATH = SCRIPT_DIR / "result_comments.json"
+FAILED_COMMENT_PATH = SCRIPT_DIR / "gagal_comments.json"
+COMMENT_URLS = [
+    "https://theconservativetreehouse.com/blog/2024/07/26/israeli-prime-minister-benjamin-netanyahu-holds-meeting-with-president-trump-in-mar-a-lago/",
+    "https://theconservativetreehouse.com/blog/2025/06/15/sunday-talks-bret-baier-interviews-israeli-prime-minister-benjamin-netanyahu/",
+    "https://theconservativetreehouse.com/blog/2025/09/27/benjamin-netanyahu-says-buying-tiktok-for-israeli-influence-is-the-most-important-purchase-going-on-right-now/",
+    "https://theconservativetreehouse.com/blog/2026/06/03/president-trump-gives-extensive-interview-on-iran-issues-confirms-testy-conversation-with-benjamin-netanyahu/",
+]
+
 
 
 def _format_error_log(error: Exception) -> str:
@@ -248,6 +264,218 @@ def request(url):
     soup = BeautifulSoup(response.text, "html.parser")
 
     return soup   
+
+# ==========================================
+# CRAWLING KOMENTAR CTH
+# ==========================================
+
+def _request_cth(session, url):
+    response = session.get(
+        url,
+        timeout=40,
+        allow_redirects=False
+    )
+
+    if response.status_code != 200:
+        raise requests.HTTPError(
+            f"HTTP {response.status_code} untuk {url}",
+            response=response
+        )
+
+    return response.content.decode("utf-8-sig")
+
+
+def get_comments(html, article_url, page_url):
+    soup = BeautifulSoup(html, "html.parser")
+
+    nodes = soup.select(".wpd-comment-text")
+
+    if not nodes:
+        raise ValueError(
+            f"Komentar tidak ditemukan di {page_url}"
+        )
+
+    comments = []
+
+    for node in nodes:
+        text = node.get_text(" ", strip=True)
+
+        if not text or text.lower() in {
+            "[deleted]", "[removed]"
+        }:
+            continue
+
+        card = node.find_parent(class_="wpd-comment")
+
+        card_id = card.get("id", "") if card else ""
+
+        match = re.match(r"wpd-comm-(\d+)", card_id)
+
+        if not match:
+            raise ValueError(
+                f"ID komentar tidak ditemukan di {page_url}"
+            )
+
+        comments.append({
+            "article_url": article_url,
+            "comment_id": match.group(1),
+            "comment_text": text
+        })
+
+    # Mengambil halaman komentar berikutnya
+    links = set()
+
+    pattern = re.escape(article_url) + r"comment-page-[1-9]\d*/?"
+
+    for element in soup.select('a[href*="comment-page-"]'):
+        link, _ = urldefrag(
+            urljoin(page_url, element["href"])
+        )
+
+        if re.fullmatch(pattern, link):
+            links.add(link.rstrip("/") + "/")
+
+    return comments, sorted(links)
+
+
+def run_comment_scraper():
+    unique = {}
+
+    scrape_time = datetime.now(WIB_TZ).isoformat(
+        timespec="seconds"
+    )
+
+    url = COMMENT_SITE + "/robots.txt"
+
+    try:
+        with requests.Session() as session:
+
+            session.headers.update({
+                "User-Agent": COMMENT_AGENT
+            })
+
+            # Memeriksa aturan robots.txt
+            rules = RobotFileParser()
+
+            rules.parse(
+                _request_cth(session, url).splitlines()
+            )
+
+            delay = max(
+                4,
+                rules.crawl_delay(COMMENT_AGENT) or 0
+            )
+
+            # Looping seluruh artikel
+            for article in dict.fromkeys(COMMENT_URLS):
+
+                article = article.strip().rstrip("/") + "/"
+
+                pending = [article]
+                visited = set()
+
+                before = len(unique)
+
+                print(f"Memproses artikel: {article}")
+
+                while pending:
+                    url = pending.pop(0)
+
+                    if url in visited:
+                        continue
+
+                    if len(visited) >= 50:
+                        raise RuntimeError(
+                            "Batas maksimal halaman tercapai."
+                        )
+
+                    if not rules.can_fetch(COMMENT_AGENT, url):
+                        raise PermissionError(
+                            f"robots.txt melarang akses: {url}"
+                        )
+
+                    visited.add(url)
+
+                    time.sleep(delay)
+
+                    html = _request_cth(session, url)
+
+                    comments, links = get_comments(
+                        html,
+                        article,
+                        url
+                    )
+
+                    # Menghindari duplikasi komentar
+                    for row in comments:
+                        key = (
+                            article,
+                            row["comment_id"]
+                        )
+
+                        unique[key] = row
+
+                    pending.extend(links)
+
+                    print(
+                        f"{len(comments)} komentar terbaca",
+                        flush=True
+                    )
+
+                total = len(unique) - before
+
+                if not total:
+                    raise ValueError(
+                        f"Tidak ada komentar valid: {article}"
+                    )
+
+                print(
+                    f"Komentar unik artikel ini: {total}"
+                )
+
+        if not unique:
+            raise ValueError(
+                "Tidak ada komentar yang berhasil diambil."
+            )
+
+    except Exception as error:
+
+        error_log = _format_error_log(error)
+
+        logger.error(
+            "Gagal mengambil komentar %s: %s",
+            url,
+            error_log
+        )
+
+        save_failed_articles(
+            [{
+                "url": url,
+                "waktu_scraping": scrape_time,
+                "log": error_log
+            }],
+            output_path=FAILED_COMMENT_PATH
+        )
+
+        raise
+
+    # Menyimpan hasil crawling ke JSON
+    temp_path = COMMENT_OUTPUT_PATH.with_suffix(".json.tmp")
+
+    with temp_path.open("w", encoding="utf-8") as file:
+        json.dump(
+            list(unique.values()),
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    temp_path.replace(COMMENT_OUTPUT_PATH)
+
+    print("=== HASIL CRAWLING KOMENTAR ===")
+    print(f"Total komentar unik: {len(unique)}")
+    print(f"Target 1000 tercapai: {len(unique) >= 1000}")
+    print(f"Disimpan di: {COMMENT_OUTPUT_PATH}")
 
 run_scraper = main
 

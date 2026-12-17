@@ -122,5 +122,74 @@ def validate_raw_data():
 
     return validated_articles
 
+# Validasi komentar CTH. File artikel VOI tetap menggunakan variabel di atas.
+RAW_COMMENTS_FILE = SCRIPT_DIR / "result_comments.json"
+VALIDATED_COMMENTS_FILE = SCRIPT_DIR / "validated_comments.json"
+
+
+def validate_raw_comments():
+    """Validasi isi file komentar tanpa mengubah data artikel atau database."""
+    if not RAW_COMMENTS_FILE.is_file():
+        raise FileNotFoundError(
+            f"{RAW_COMMENTS_FILE} belum ada. Jalankan run_comment_scraper() dahulu."
+        )
+
+    with RAW_COMMENTS_FILE.open(encoding="utf-8-sig") as file:
+        rows = json.load(file)
+    if not isinstance(rows, list):
+        raise ValueError("result_comments.json harus berisi daftar komentar.")
+
+    valid = []
+    seen = set()
+    invalid = duplicates = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid += 1
+            continue
+
+        url = row.get("article_url")
+        uid = row.get("comment_id")
+        text = row.get("comment_text")
+        if not (isinstance(url, str) and isinstance(text, str)
+                and isinstance(uid, (str, int))):
+            invalid += 1
+            continue
+
+        url = url.strip().rstrip("/") + "/"
+        uid = str(uid).strip()
+        text = text.strip()
+        if (not re.fullmatch(r"https://theconservativetreehouse\.com/blog/\d{4}/\d{2}/\d{2}/[a-z0-9-]+/", url)
+                or not re.fullmatch(r"[0-9]+", uid)
+                or not text or text.lower() in {"[deleted]", "[removed]"}):
+            invalid += 1
+            continue
+
+        # Satu artikel dapat memiliki banyak komentar dan balasan.
+        key = (url, uid)
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        valid.append({"article_url": url, "comment_id": uid, "comment_text": text})
+
+    if not valid:
+        raise ValueError("Tidak ada komentar valid. Hasil sebelumnya tidak ditimpa.")
+
+    tmp = VALIDATED_COMMENTS_FILE.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as file:
+        json.dump(valid, file, indent=4, ensure_ascii=False)
+    tmp.replace(VALIDATED_COMMENTS_FILE)
+
+    print("=== HASIL VALIDASI KOMENTAR ===")
+    print(f"Total dibaca      : {len(rows)}")
+    print(f"Tidak valid       : {invalid}")
+    print(f"Duplikat URL + ID : {duplicates}")
+    print(f"Lolos validasi    : {len(valid)}")
+    print(f"Jumlah artikel    : {len({item['article_url'] for item in valid})}")
+    print(f"Target 1000       : {'tercapai' if len(valid) >= 1000 else 'belum tercapai'}")
+    print(f"Disimpan di       : {VALIDATED_COMMENTS_FILE}")
+    return len(valid)
+
+
 if __name__ == "__main__":
     validate_raw_data()
